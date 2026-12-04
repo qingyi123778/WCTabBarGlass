@@ -64,7 +64,7 @@ static void WCStopBlurAnimator(UIViewPropertyAnimator *animator) {
 @property(nonatomic,strong) CAGradientLayer *wash;
 @property(nonatomic) NSUInteger displayedIndex;
 @property(nonatomic) BOOL updating;
-@property(nonatomic) BOOL frosted;
+@property(nonatomic) BOOL snapshotting;
 @end
 @implementation WCGlassState
 - (void)dealloc {
@@ -108,37 +108,27 @@ static CGFloat WCValue(WCParameter p) {
     double value = [saved doubleValue];
     return isfinite(value) ? MIN(WCMaximum[p], MAX(WCMinimum[p], value)) : WCDefault[p];
 }
-
-// UIVisualEffectView 的 backdrop 由 render server 现场采样窗口内容，一旦离开窗口合成树
-// （snapshotView、drawViewHierarchyInRect、转场重挂）就采不到像素，iOS 16 会退回纯黑，
-// 胶囊因此变成黑框。这些路径改用不依赖 backdrop 的磨砂底色，任何渲染方式都不会黑。
-static UIColor *WCFrostColor(BOOL dark) {
-    return dark ? [UIColor colorWithWhite:0.118 alpha:0.94]
-                : [UIColor colorWithWhite:0.965 alpha:0.92];
-}
-
-static void WCApplyFill(WCGlassState *state, BOOL dark) {
+// UIVisualEffectView 的 backdrop 由 render server 现场采样窗口内容。离屏绘制或转场重挂时
+// 采样不到像素，iOS 16 会整块输出纯黑，胶囊就成了黑框。这里只切换色调与可见性：
+// 不碰 frame、不碰 transform、不触发布局，避免把 item 的 sublayerTransform 记成中间态。
+static void WCSetFrosted(WCGlassState *state, BOOL frosted, BOOL opaque) {
+    if (!state.baseFill || !state.blur) return;
     BOOL solid = UIAccessibilityIsReduceTransparencyEnabled();
-    state.baseFill.frame = state.plate.bounds;
-    state.baseFill.layer.cornerRadius = state.plate.layer.cornerRadius;
-    if (state.frosted) {
+    CGFloat opacity = solid ? 1 : 1-WCValue(WCTransparency);
+    BOOL dark = state.bar.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
+    state.snapshotting = frosted;
+    if (frosted) {
         state.blur.hidden = YES;
-        state.baseFill.backgroundColor = solid
-            ? [UIColor colorWithWhite:dark ? 0.12 : 1 alpha:1]
-            : WCFrostColor(dark);
+        // 离屏绘制要盖住黑色 backdrop；转场中的 live bar 只需收起模糊层，
+        // 底色保持用户设定，胶囊变成没有模糊的浅色玻璃，不会遮挡图标。
+        state.baseFill.backgroundColor = opaque
+            ? [UIColor colorWithWhite:dark ? 0.11 : 0.97 alpha:0.90]
+            : [[UIColor colorWithWhite:dark ? 0.12 : 1 alpha:1] colorWithAlphaComponent:solid ? 1 : opacity*opacity];
         return;
     }
-    CGFloat opacity = solid ? 1 : 1-WCValue(WCTransparency);
+    state.blur.hidden = solid || WCValue(WCBlur)*opacity == 0;
     state.baseFill.backgroundColor = [[UIColor colorWithWhite:dark ? 0.12 : 1 alpha:1]
                                       colorWithAlphaComponent:solid ? 1 : opacity*opacity];
-    state.blur.hidden = solid || WCValue(WCBlur)*opacity == 0;
-}
-
-static void WCSetFrosted(WCGlassState *state, BOOL frosted) {
-    if (!state.baseFill || !state.plate || state.frosted == frosted) return;
-    state.frosted = frosted;
-    if (frosted) WCInvalidateBlur(state);
-    WCApplyFill(state, state.bar.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark);
 }
 
 static NSString *WCDisplay(WCParameter p, CGFloat value) {
@@ -816,8 +806,6 @@ static void WCLayout(UIView *bar) {
         state.bar = bar;
         state.updating = YES;
         state.displayedIndex = NSNotFound;
-        // 转场副本永远不在窗口合成树里，模糊只会被渲染成黑块。
-        state.frosted = snapshot != nil;
         state.appearance = [system.standardAppearance copy];
         if (@available(iOS 15.0,*)) state.scrollAppearance = [system.scrollEdgeAppearance copy];
         state.background = bar.backgroundColor;
@@ -862,7 +850,7 @@ static void WCLayout(UIView *bar) {
     BOOL solid = UIAccessibilityIsReduceTransparencyEnabled();
     CGFloat opacity = solid ? 1 : 1-WCValue(WCTransparency);
     CGFloat fraction = WCValue(WCBlur)*opacity;
-    if (!state.frosted) WCUpdateBlur(state,fraction);
+    WCUpdateBlur(state,fraction);
     [UIView performWithoutAnimation:^{
         BOOL hideTitles = [NSUserDefaults.standardUserDefaults boolForKey:WCHideLargeText];
         if (!hideTitles && state.labelHidden.count) {
@@ -1039,7 +1027,7 @@ static void WCLayout(UIView *bar) {
         state.blur.frame = state.plate.bounds;
         state.blur.layer.cornerRadius = radius;
         state.blur.clipsToBounds = state.blurAnimator != nil;
-        if (state.blurAnimator || state.frosted) {
+        if (state.blurAnimator) {
             UIColor *washColor = dark ? UIColor.blackColor : UIColor.whiteColor;
             state.wash.frame = CGRectMake(CGRectGetMinX(bar.bounds),CGRectGetMinY(frame)-15.5,barWidth,barHeight-y+15.5);
             state.wash.locations = @[@0.18296,@0.97128];
@@ -1048,7 +1036,11 @@ static void WCLayout(UIView *bar) {
             state.rim.frame = CGRectInset(state.plate.bounds,-2,-2);
             state.wash.opacity = opacity;
             state.rim.alpha = opacity;
-            WCApplyFill(state,dark);
+            state.blur.hidden = state.snapshotting || solid || fraction == 0;
+            UIColor *neutral = [UIColor colorWithWhite:dark ? 0.12 : 1 alpha:1];
+            state.baseFill.frame = state.plate.bounds;
+            state.baseFill.layer.cornerRadius = radius;
+            state.baseFill.backgroundColor = [neutral colorWithAlphaComponent:solid ? 1 : opacity*opacity];
         }
         state.itemCount = count;
         state.slotWidth = width;
@@ -1168,28 +1160,10 @@ static UIView *WCPrepareBarSnapshot(UIView *view, UIView *bar) {
     view.accessibilityElementsHidden = YES;
     // A transition view must be ready before attachment; the real bar may stay hidden throughout.
     WCLayout(view);
+    // 副本不在窗口合成树里，backdrop 采不到内容会输出黑色。收起模糊层、留半透明底色，
+    // 胶囊变成浅色玻璃，图标仍然透得出来。
+    WCSetFrosted(objc_getAssociatedObject(view,&WCStateKey),YES,NO);
     return view;
-}
-// backdrop 只在窗口合成树里有效，离屏绘制前把胶囊换成磨砂底色。
-// 返回 YES 表示外观刚被切换过，调用方的 drawViewHierarchy 需要等一次屏幕更新。
-static BOOL WCBeginOffscreen(UIView *bar, WCGlassState *state) {
-    if (!state || state.frosted) return NO;
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    WCSetFrosted(state,YES);
-    [bar.window.layer displayIfNeeded];
-    [CATransaction commit];
-    [CATransaction flush];
-    return YES;
-}
-static void WCEndOffscreen(WCGlassState *state, BOOL switched) {
-    if (!state || !switched) return;
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    WCSetFrosted(state,NO);
-    [CATransaction commit];
-    // 走一遍完整布局，重建 animator 并把 blur 的可见性还原。
-    WCLayout(state.bar);
 }
 static UIImage *WCCaptureCompositedBar(UIView *bar) {
     if (![NSThread isMainThread] || ![NSUserDefaults.standardUserDefaults boolForKey:WCEnabled] || !WCSettingsMethodsAreLocal()) return nil;
@@ -1203,7 +1177,12 @@ static UIImage *WCCaptureCompositedBar(UIView *bar) {
     CGRect rect = [bar convertRect:bar.bounds toView:window];
     if (CGRectIsEmpty(rect) || !CGRectContainsRect(window.bounds,rect)) return nil;
     WCGlassState *state = objc_getAssociatedObject(bar,&WCStateKey);
-    BOOL switched = WCBeginOffscreen(bar,state);
+    // 截图前把胶囊换成实心磨砂，离屏绘制拿不到 backdrop 时不会再刷成黑色。
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    WCSetFrosted(state,YES,YES);
+    [CATransaction commit];
+    [CATransaction flush];
     UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat preferredFormat];
     format.scale = window.screen.scale;
     format.opaque = YES;
@@ -1211,9 +1190,12 @@ static UIImage *WCCaptureCompositedBar(UIView *bar) {
     __block BOOL drawn = NO;
     UIImage *image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
         // CUtility's default CALayer render loses backdrop filters; include the live window hierarchy.
-        drawn = [window drawViewHierarchyInRect:CGRectOffset(window.bounds,-rect.origin.x,-rect.origin.y) afterScreenUpdates:switched];
+        drawn = [window drawViewHierarchyInRect:CGRectOffset(window.bounds,-rect.origin.x,-rect.origin.y) afterScreenUpdates:NO];
     }];
-    WCEndOffscreen(state,switched);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    WCSetFrosted(state,NO,NO);
+    [CATransaction commit];
     return drawn ? image : nil;
 }
 static char WCPreparedTabBarImageKey, WCSidebarCompositionKey;
@@ -1245,12 +1227,19 @@ static UIImage *WCGVisibleHomePage(UIView *bar, UIView *home) {
     format.scale = window.screen.scale;
     format.opaque = YES;
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:window.bounds.size format:format];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    WCSetFrosted(state,YES,YES);
+    [CATransaction commit];
+    [CATransaction flush];
     __block BOOL drawn = NO;
-    BOOL switched = WCBeginOffscreen(bar,state);
     UIImage *image = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
-        drawn = [window drawViewHierarchyInRect:(CGRect){CGPointZero,window.bounds.size} afterScreenUpdates:switched];
+        drawn = [window drawViewHierarchyInRect:(CGRect){CGPointZero,window.bounds.size} afterScreenUpdates:NO];
     }];
-    WCEndOffscreen(state,switched);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    WCSetFrosted(state,NO,NO);
+    [CATransaction commit];
     return drawn ? image : nil;
 }
 
@@ -1302,25 +1291,30 @@ static BOOL WCGPageFits(UIImage *page, CGFloat width, CGFloat height) {
 - (void)prepareTabBarForTransition:(id)transition {
     // The live bar still has its settled backdrop before WeChat swaps in its copies.
     UIView *bar = [(id)self respondsToSelector:@selector(tabBarView)] ? self.tabBarView : nil;
-    // 两次截图共用一次磨砂切换，避免来回重建 backdrop。
-    WCGlassState *state = bar ? objc_getAssociatedObject(bar,&WCStateKey) : nil;
-    BOOL switched = WCBeginOffscreen(bar,state);
     UIImage *page = WCGPageBeforeSwap(bar,transition);
     UIImage *image = WCCaptureCompositedBar(bar);
-    WCEndOffscreen(state,switched);
+    // 转场会把 tab bar 摘下再挂回，backdrop 失效后 UIKit 会把模糊层刷成黑色。
+    // 这里只收起模糊层、保留用户设定的底色，胶囊变成没有模糊的浅色玻璃，不会变黑。
+    WCGlassState *live = bar ? objc_getAssociatedObject(bar,&WCStateKey) : nil;
+    if (live) {
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        WCSetFrosted(live,YES,NO);
+        [CATransaction commit];
+        [CATransaction flush];
+    }
     %orig;
     if (transition) {
         objc_setAssociatedObject(transition,&WCPreparedHomePageKey,page,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(transition,&WCPreparedTabBarImageKey,image,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    // 转场把 tab bar 摘下再挂回，UIKit 会丢弃已建立的 backdrop；结束后强制重建一次，
-    // 否则后续布局沿用失效的 effect，胶囊停在黑底上。
-    if (bar) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.55*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
-            WCGlassState *current = objc_getAssociatedObject(bar,&WCStateKey);
-            if (!current || current.frosted) return;
-            WCInvalidateBlur(current);
-            WCLayout(bar);
+    // 转场结束把模糊层放回来；只改可见性，不重排布局。
+    if (live) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(0.65*NSEC_PER_SEC)),dispatch_get_main_queue(),^{
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            WCSetFrosted(live,NO,NO);
+            [CATransaction commit];
         });
     }
 }
