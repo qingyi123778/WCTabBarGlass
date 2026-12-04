@@ -13,6 +13,7 @@
 
 !/README.md
 !/LICENSE
+!/.gitattributes
 !/.github/
 !/.github/workflows/
 !/.github/workflows/build.yml

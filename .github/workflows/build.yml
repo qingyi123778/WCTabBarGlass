@@ -21,6 +21,11 @@ jobs:
           mkdir -p "$HOME/theos/sdks"
           cp -R /tmp/sdks-master/*.sdk "$HOME/theos/sdks/"
 
+      - name: Normalize control
+        run: |
+          perl -pi -e 's/\r$//' control Makefile
+          file control Makefile
+
       - name: Build
         run: |
           export THEOS="$HOME/theos"
@@ -47,6 +52,11 @@ jobs:
           unzip -q /tmp/sdks.zip -d /tmp
           mkdir -p "$HOME/theos/sdks"
           cp -R /tmp/sdks-master/*.sdk "$HOME/theos/sdks/"
+
+      - name: Normalize control
+        run: |
+          perl -pi -e 's/\r$//' control Makefile
+          file control Makefile
 
       - name: Build
         run: |
