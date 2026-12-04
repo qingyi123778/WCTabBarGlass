@@ -1,0 +1,61 @@
+name: Build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  rootless:
+    name: Rootless deb
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Theos
+        run: |
+          brew install ldid xz
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
+          curl -fsSL -o /tmp/sdks.zip https://github.com/theos/sdks/archive/refs/heads/master.zip
+          unzip -q /tmp/sdks.zip -d /tmp
+          mkdir -p "$HOME/theos/sdks"
+          cp -R /tmp/sdks-master/*.sdk "$HOME/theos/sdks/"
+
+      - name: Build
+        run: |
+          export THEOS="$HOME/theos"
+          make clean package FINALPACKAGE=1
+          ls -l packages/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wctabbarglass-rootless
+          path: packages/*.deb
+          if-no-files-found: error
+
+  rootless-dopamine:
+    name: RootHide deb
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Theos
+        run: |
+          brew install ldid xz
+          git clone --recursive --depth 1 https://github.com/roothide/theos.git "$HOME/theos"
+          curl -fsSL -o /tmp/sdks.zip https://github.com/theos/sdks/archive/refs/heads/master.zip
+          unzip -q /tmp/sdks.zip -d /tmp
+          mkdir -p "$HOME/theos/sdks"
+          cp -R /tmp/sdks-master/*.sdk "$HOME/theos/sdks/"
+
+      - name: Build
+        run: |
+          export THEOS="$HOME/theos"
+          make clean package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide
+          ls -l packages/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wctabbarglass-roothide
+          path: packages/*.deb
+          if-no-files-found: error
